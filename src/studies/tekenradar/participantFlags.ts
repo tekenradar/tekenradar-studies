@@ -112,6 +112,38 @@ export const ParticipantFlags = {
       likely: 'likely'
     }
   },
+  // Set by the recruitment list's study actions, see customRules/externalStudyActions.ts
+  externalStudy: {
+    name: {
+      key: 'externalStudyName'
+    },
+    decision: {
+      key: 'externalStudyDecision',
+      values: {
+        stopped: 'stopped',
+        paused: 'paused12Months',
+        continued: 'continued'
+      }
+    },
+    changedAt: {
+      key: 'externalStudyChangedAt'
+    },
+    pausedUntil: {
+      key: 'externalStudyPausedUntil'
+    },
+    // Only during a pause: the earliest moment for the next survey, if the researcher ends it early
+    continueEarliest: {
+      key: 'externalStudyContinueEarliest'
+    },
+    // Only during a pause: the new date of the last postponed survey, to recognise the paused schedule
+    lastPostponed: {
+      key: 'externalStudyLastPostponed'
+    },
+    // Only while "continue" runs, see bringForward
+    firstPostponed: {
+      key: 'externalStudyFirstPostponed'
+    },
+  },
   consents: {
     defaultStudy: {
       key: 'consentDefaultStudy',

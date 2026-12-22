@@ -5,6 +5,7 @@ import { participantMessages } from "./messageConfigs/participantMessages";
 import { weeklyTBMessage } from "./messageConfigs/weeklyTBMessage";
 import { researcherNotificationMessages } from "./messageConfigs/researcherNotifications";
 import { assignDeleteContactDataSurvey } from "./customRules/assignDeleteContactDataSurvey";
+import { externalStudyActions } from "./customRules/externalStudyActions";
 import { removeConfidentialData } from "./customRules/removeConfidentialData";
 
 
@@ -16,6 +17,7 @@ export const TekenradarStudy: Study = {
     changeFollowupTimingToNow,
     assignDeleteContactDataSurvey,
     removeConfidentialData,
+    ...externalStudyActions,
   ],
   messageConfigs: [
     participantMessages,
