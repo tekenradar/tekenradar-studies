@@ -135,6 +135,14 @@ export const ParticipantFlags = {
     continueEarliest: {
       key: 'externalStudyContinueEarliest'
     },
+    // Only during a pause: the new date of the last postponed survey, to recognise the paused schedule
+    lastPostponed: {
+      key: 'externalStudyLastPostponed'
+    },
+    // Only while "continue" runs, see bringForward
+    firstPostponed: {
+      key: 'externalStudyFirstPostponed'
+    },
   },
   consents: {
     defaultStudy: {

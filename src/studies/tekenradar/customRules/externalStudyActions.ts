@@ -3,7 +3,7 @@ import { Expression } from "survey-engine/data_types";
 import { ParticipantFlags } from "../participantFlags";
 import { emailKeys } from "../studyRules";
 import {
-  addFollowUpSurvey, isSurveyExpired, removeFollowUpMessagesForSurvey,
+  addFollowUpSurvey, handleExpired_removeSurvey, isSurveyExpired, removeFollowUpMessagesForSurvey,
   QuitFollowUp_key, Standardflow_Adults_key, Standardflow_Kids_key,
   T3_Adults_key, T6_Adults_key, T9_Adults_key, T12_Adults_key,
   T3_Kids_key, T6_Kids_key, T9_Kids_key, T12_Kids_key,
@@ -26,11 +26,6 @@ const PAUSE_DAYS = 365;
 const CONTINUE_EARLIEST_DAYS = 90;
 const FOLLOW_UP_ACTIVE_DAYS = 89;
 const STANDARDFLOW_ACTIVE_DAYS = 7 * 6;
-/**
- * In the normal schedule the next survey is never more than 90 days away; in a paused one it is about
- * a year away. This tells them apart, so running "pause" twice doesn't add a second year.
- */
-const NORMAL_SCHEDULE_DAYS = 100;
 
 const standardflowKeys = [Standardflow_Adults_key, Standardflow_Kids_key];
 const lastFollowUpKeys = [T12_Adults_key, T12_Kids_key];
@@ -47,37 +42,29 @@ type Decision = keyof typeof flags.decision.values;
 const now = () => StudyEngine.timestampWithOffset({ seconds: 0 });
 const assignedFrom = (surveyKey: string) => StudyEngine.participantState.getSurveyKeyAssignedFrom(surveyKey);
 const isAssigned = (surveyKey: string) => StudyEngine.participantState.hasSurveyKeyAssigned(surveyKey);
+/** Open now or later. An expired survey stays assigned until the timer rules have run. */
+const isPending = (surveyKey: string) => StudyEngine.and(isAssigned(surveyKey), StudyEngine.not(isSurveyExpired(surveyKey)));
 const removeSurvey = (surveyKey: string) => StudyEngine.participantActions.assignedSurveys.remove(surveyKey, 'all');
 
 const hasFlowSurvey = () => StudyEngine.or(...flowKeys.map(isAssigned));
 
-/** The participant is in the 3-monthly flow, and it isn't paused. */
-const isInNormalSchedule = () => StudyEngine.or(...flowKeys.map(key => StudyEngine.and(
-  isAssigned(key),
-  StudyEngine.lt(assignedFrom(key), StudyEngine.timestampWithOffset({ days: NORMAL_SCHEDULE_DAYS })),
-)));
-
 const flagAsTimestamp = (flagKey: string) => StudyEngine.parseValueAsNum(StudyEngine.participantState.getParticipantFlagValue(flagKey));
 
 /**
- * The pause is still running and all surveys wait for its end. Not true when a new report restarted
- * the schedule during the pause: those surveys already come at the normal time.
+ * The pause is still running and the postponed surveys are still there. Not true when a new report
+ * restarted the schedule during the pause: that replaces all surveys, also the last one.
  */
-const isWaitingForPauseEnd = () => {
-  // A day of margin: surveys and flag are set one after the other, so they can differ by a second.
-  const pauseEnd = () => StudyEngine.timestampWithOffset({ days: -1 }, flagAsTimestamp(flags.pausedUntil.key));
-  return StudyEngine.and(
-    StudyEngine.participantState.hasParticipantFlagKeyAndValue(flags.decision.key, flags.decision.values.paused),
-    StudyEngine.participantState.hasParticipantFlagKey(flags.pausedUntil.key),
-    StudyEngine.participantState.hasParticipantFlagKey(flags.continueEarliest.key),
-    StudyEngine.lt(now(), pauseEnd()),
-    hasFlowSurvey(),
-    ...flowKeys.map(key => StudyEngine.or(
-      StudyEngine.not(isAssigned(key)),
-      StudyEngine.gte(assignedFrom(key), pauseEnd()),
-    )),
-  );
-}
+const isWaitingForPauseEnd = () => StudyEngine.and(
+  StudyEngine.participantState.hasParticipantFlagKeyAndValue(flags.decision.key, flags.decision.values.paused),
+  StudyEngine.lt(now(), flagAsTimestamp(flags.pausedUntil.key)),
+  StudyEngine.or(...flowKeys.map(key => StudyEngine.eq(assignedFrom(key), flagAsTimestamp(flags.lastPostponed.key)))),
+);
+
+/** The participant is in the 3-monthly flow, and it isn't paused. */
+const isInNormalSchedule = () => StudyEngine.and(
+  StudyEngine.or(...flowKeys.map(isPending)),
+  StudyEngine.not(isWaitingForPauseEnd()),
+);
 
 const isRecorded = (studyName: string, decision: Decision) => StudyEngine.and(
   StudyEngine.participantState.hasParticipantFlagKeyAndValue(flags.name.key, studyName),
@@ -100,6 +87,7 @@ const record = (studyName: string, decision: Decision) => {
     ] : [
       removeFlag(flags.pausedUntil.key),
       removeFlag(flags.continueEarliest.key),
+      removeFlag(flags.lastPostponed.key),
     ]),
     reports.init(reportKey),
     reports.updateData(reportKey, 'studyName', studyName, 'string'),
@@ -111,15 +99,19 @@ const record = (studyName: string, decision: Decision) => {
 const stop = (studyName: string): Expression[] => [
   StudyEngine.ifThen(
     StudyEngine.or(hasFlowSurvey(), StudyEngine.not(isRecorded(studyName, 'stopped'))),
-    ...flowKeys.map(removeSurvey),
-    ...followUpKeys.map(removeFollowUpMessagesForSurvey),
-    StudyEngine.participantActions.messages.remove(emailKeys.StandardflowReminder),
-    removeSurvey(QuitFollowUp_key),
-    // Not quitFollowUp(): that also removes the weekly and contact data surveys, and the flags that
-    // put the participant on the recruitment list. "quitted" lets a new report start a new flow.
-    StudyEngine.participantActions.updateFlag(ParticipantFlags.followUp.key, ParticipantFlags.followUp.values.quitted),
-    StudyEngine.participantActions.removeFlag(ParticipantFlags.postalCode.key),
-    StudyEngine.participantActions.removeFlag(ParticipantFlags.tbExposure.key),
+    // Without these surveys (declined or finished), the choice is only recorded.
+    StudyEngine.ifThen(
+      hasFlowSurvey(),
+      ...flowKeys.map(removeSurvey),
+      ...followUpKeys.map(removeFollowUpMessagesForSurvey),
+      StudyEngine.participantActions.messages.remove(emailKeys.StandardflowReminder),
+      removeSurvey(QuitFollowUp_key),
+      // Not quitFollowUp(): that also removes the weekly and contact data surveys, and the flags that
+      // put the participant on the recruitment list. "quitted" lets a new report start a new flow.
+      StudyEngine.participantActions.updateFlag(ParticipantFlags.followUp.key, ParticipantFlags.followUp.values.quitted),
+      StudyEngine.participantActions.removeFlag(ParticipantFlags.postalCode.key),
+      StudyEngine.participantActions.removeFlag(ParticipantFlags.tbExposure.key),
+    ),
     record(studyName, 'stopped'),
   ),
 ];
@@ -147,14 +139,18 @@ const moveFollowUp = (surveyKey: string, from: Expression) => StudyEngine.do(
   StudyEngine.participantActions.messages.add(`${surveyKey}_reminder`, StudyEngine.timestampWithOffset({ days: 14 }, assignedFrom(surveyKey))),
 );
 
+/** Called for each postponed survey in order, so the last one stays. */
+const rememberLastPostponed = (surveyKey: string) => StudyEngine.participantActions.updateFlag(flags.lastPostponed.key, assignedFrom(surveyKey));
+
 const postponeStandardflow = (surveyKey: string) => StudyEngine.ifThen(
-  StudyEngine.and(isAssigned(surveyKey), StudyEngine.not(isSurveyExpired(surveyKey))),
+  isPending(surveyKey),
   moveStandardflow(surveyKey, StudyEngine.timestampWithOffset({ days: PAUSE_DAYS })),
+  rememberLastPostponed(surveyKey),
 );
 
 const postponeFollowUp = (surveyKey: string) => StudyEngine.ifThen(
   // An expired survey is left to the timer rules, which finish the follow-up after T12.
-  StudyEngine.and(isAssigned(surveyKey), StudyEngine.not(isSurveyExpired(surveyKey))),
+  isPending(surveyKey),
   StudyEngine.if(
     StudyEngine.gt(assignedFrom(surveyKey), now()),
     // Not open yet: the same moment, a year later.
@@ -167,6 +163,7 @@ const postponeFollowUp = (surveyKey: string) => StudyEngine.ifThen(
       ...(lastFollowUpKeys.includes(surveyKey) ? [addFollowUpSurvey(surveyKey, PAUSE_DAYS, FOLLOW_UP_ACTIVE_DAYS)] : []),
     ),
   ),
+  StudyEngine.ifThen(isAssigned(surveyKey), rememberLastPostponed(surveyKey)),
 );
 
 const pause = (studyName: string): Expression[] => [
@@ -179,26 +176,24 @@ const pause = (studyName: string): Expression[] => [
 ];
 
 /** The first survey moves to `continueEarliest`; the ones after it keep their distance to it. */
-const bringForward = (standardflowKey: string, followUpKeysInOrder: string[]) => StudyEngine.do(
-  StudyEngine.ifThen(
-    isAssigned(standardflowKey),
-    moveStandardflow(standardflowKey, flagAsTimestamp(flags.continueEarliest.key)),
-  ),
-  ...followUpKeysInOrder.map((firstKey, index) => StudyEngine.ifThen(
-    // The engine's "and" needs at least two conditions, and T3 has no surveys before it.
-    index === 0 ? isAssigned(firstKey) : StudyEngine.and(
-      isAssigned(firstKey),
-      ...followUpKeysInOrder.slice(0, index).map(key => StudyEngine.not(isAssigned(key))),
-    ),
-    // The first survey moves last, because the others need its old date.
-    ...followUpKeysInOrder.slice(index).reverse().map(key => StudyEngine.ifThen(
+const bringForward = () => {
+  const from = (surveyKey: string) => StudyEngine.sum(
+    assignedFrom(surveyKey),
+    flagAsTimestamp(flags.continueEarliest.key),
+    StudyEngine.neg(flagAsTimestamp(flags.firstPostponed.key)),
+  );
+  return StudyEngine.do(
+    ...flowKeys.map(handleExpired_removeSurvey),
+    // From last to first, so the first survey's date stays.
+    ...[...flowKeys].reverse().map(key => StudyEngine.ifThen(
       isAssigned(key),
-      moveFollowUp(key, StudyEngine.sum(
-        flagAsTimestamp(flags.continueEarliest.key), assignedFrom(key), StudyEngine.neg(assignedFrom(firstKey)),
-      )),
+      StudyEngine.participantActions.updateFlag(flags.firstPostponed.key, assignedFrom(key)),
     )),
-  )),
-);
+    ...standardflowKeys.map(key => StudyEngine.ifThen(isAssigned(key), moveStandardflow(key, from(key)))),
+    ...followUpKeys.map(key => StudyEngine.ifThen(isAssigned(key), moveFollowUp(key, from(key)))),
+    StudyEngine.participantActions.removeFlag(flags.firstPostponed.key),
+  );
+}
 
 /**
  * Not paused: changes no surveys. During a pause: brings them forward. After a stop: does nothing,
@@ -212,8 +207,7 @@ const continueFlow = (studyName: string): Expression[] => [
       StudyEngine.lt(flagAsTimestamp(flags.continueEarliest.key), now()),
       StudyEngine.participantActions.updateFlag(flags.continueEarliest.key, now()),
     ),
-    bringForward(Standardflow_Adults_key, [T3_Adults_key, T6_Adults_key, T9_Adults_key, T12_Adults_key]),
-    bringForward(Standardflow_Kids_key, [T3_Kids_key, T6_Kids_key, T9_Kids_key, T12_Kids_key]),
+    bringForward(),
     record(studyName, 'continued'),
   ),
   StudyEngine.ifThen(
